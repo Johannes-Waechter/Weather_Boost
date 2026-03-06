@@ -22,6 +22,55 @@ const shopify = shopifyApp({
   ...(process.env.SHOP_CUSTOM_DOMAIN
     ? { customShopDomains: [process.env.SHOP_CUSTOM_DOMAIN] }
     : {}),
+  hooks: {
+    afterAuth: async ({ session, admin }) => {
+      // Automatic Metafield Installation on App Install
+      shopify.registerWebhooks({ session });
+
+      try {
+        // Because of circular dependency issues with authenticate.admin in our service, 
+        // we'll run the exact GraphQL query directly here in the hook.
+        const CREATE_METAFIELD_DEFINITION = `
+          mutation CreateMetafieldDefinition($definition: MetafieldDefinitionInput!) {
+            metafieldDefinitionCreate(definition: $definition) {
+              createdDefinition { id name }
+              userErrors { field message }
+            }
+          }
+        `;
+
+        const metafields = [
+          {
+            name: "Season",
+            namespace: "weather_boost",
+            key: "season",
+            description: "Empfohlene Jahreszeit",
+            type: "single_line_text_field",
+            validations: [{ name: "choices", value: "[\"spring\", \"summer\", \"autumn\", \"winter\", \"übergangszeit\"]" }]
+          },
+          {
+            name: "Weather Condition",
+            namespace: "weather_boost",
+            key: "condition",
+            description: "Empfohlenes Wetter",
+            type: "single_line_text_field",
+            validations: [{ name: "choices", value: "[\"sun\", \"rain\", \"snow\", \"clouds\", \"storm\"]" }]
+          }
+        ];
+
+        for (const field of metafields) {
+          await admin.graphql(CREATE_METAFIELD_DEFINITION, {
+            variables: {
+              definition: { ...field, ownerType: "PRODUCT", pin: true },
+            },
+          });
+        }
+        console.log("Weather-Boost Metafields installed for shop:", session.shop);
+      } catch (error) {
+        console.error("Failed to install default metafields on install:", error);
+      }
+    },
+  },
 });
 
 export default shopify;

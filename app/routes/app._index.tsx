@@ -1,341 +1,215 @@
 import { useEffect } from "react";
-import type {
-  ActionFunctionArgs,
-  HeadersFunction,
-  LoaderFunctionArgs,
-} from "react-router";
-import { useFetcher } from "react-router";
+import type { ActionFunctionArgs, HeadersFunction, LoaderFunctionArgs } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
+import prisma from "../db.server";
 
+// 1. Lade die aktuellen Einstellungen aus der Datenbank
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  const { session } = await authenticate.admin(request);
+  const shopDomain = session.shop;
 
-  return null;
+  let config = await prisma.appConfig.findUnique({
+    where: { shop: shopDomain }
+  });
+
+  // Wenn noch keine Config für diesen Shop existiert, erstellen wir den Standard-Eintrag
+  if (!config) {
+    config = await prisma.appConfig.create({
+      data: { shop: shopDomain, isActive: true, fallbackEnabled: true, openWeatherApiKey: "" }
+    });
+  }
+
+  return { config, shopDomain };
 };
 
+// 2. Speichere neue Einstellungen in der Datenbank
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { admin } = await authenticate.admin(request);
-  const color = ["Red", "Orange", "Yellow", "Green"][
-    Math.floor(Math.random() * 4)
-  ];
-  const response = await admin.graphql(
-    `#graphql
-      mutation populateProduct($product: ProductCreateInput!) {
-        productCreate(product: $product) {
-          product {
-            id
-            title
-            handle
-            status
-            variants(first: 10) {
-              edges {
-                node {
-                  id
-                  price
-                  barcode
-                  createdAt
-                }
-              }
-            }
-            demoInfo: metafield(namespace: "$app", key: "demo_info") {
-              jsonValue
-            }
-          }
-        }
-      }`,
-    {
-      variables: {
-        product: {
-          title: `${color} Snowboard`,
-          metafields: [
-            {
-              namespace: "$app",
-              key: "demo_info",
-              value: "Created by React Router Template",
-            },
-          ],
-        },
-      },
-    },
-  );
-  const responseJson = await response.json();
+  const { session, admin } = await authenticate.admin(request);
+  const shopDomain = session.shop;
 
-  const product = responseJson.data!.productCreate!.product!;
-  const variantId = product.variants.edges[0]!.node!.id!;
+  const formData = await request.formData();
+  const actionType = formData.get("actionType");
 
-  const variantResponse = await admin.graphql(
-    `#graphql
-    mutation shopifyReactRouterTemplateUpdateVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-        productVariants {
-          id
-          price
-          barcode
-          createdAt
+  // Wenn der Notfall-Button geklickt wird: Registriere Metafelder sofort!
+  if (actionType === "install_metafields") {
+    const CREATE_METAFIELD_DEFINITION = `
+      mutation CreateMetafieldDefinition($definition: MetafieldDefinitionInput!) {
+        metafieldDefinitionCreate(definition: $definition) {
+          createdDefinition { id name }
+          userErrors { field message }
         }
       }
-    }`,
-    {
-      variables: {
-        productId: product.id,
-        variants: [{ id: variantId, price: "100.00" }],
+    `;
+    const metafields = [
+      {
+        name: "Season",
+        namespace: "weather_boost",
+        key: "season",
+        description: "Empfohlene Jahreszeit",
+        type: "single_line_text_field",
+        validations: [{ name: "choices", value: "[\"spring\", \"summer\", \"autumn\", \"winter\", \"übergangszeit\"]" }]
       },
-    },
-  );
-
-  const variantResponseJson = await variantResponse.json();
-
-  const metaobjectResponse = await admin.graphql(
-    `#graphql
-    mutation shopifyReactRouterTemplateUpsertMetaobject($handle: MetaobjectHandleInput!, $metaobject: MetaobjectUpsertInput!) {
-      metaobjectUpsert(handle: $handle, metaobject: $metaobject) {
-        metaobject {
-          id
-          handle
-          title: field(key: "title") {
-            jsonValue
-          }
-          description: field(key: "description") {
-            jsonValue
-          }
-        }
-        userErrors {
-          field
-          message
-        }
+      {
+        name: "Weather Condition",
+        namespace: "weather_boost",
+        key: "condition",
+        description: "Empfohlenes Wetter",
+        type: "single_line_text_field",
+        validations: [{ name: "choices", value: "[\"sun\", \"rain\", \"snow\", \"clouds\", \"storm\"]" }]
       }
-    }`,
-    {
-      variables: {
-        handle: {
-          type: "$app:example",
-          handle: "demo-entry",
-        },
-        metaobject: {
-          fields: [
-            { key: "title", value: "Demo Entry" },
-            {
-              key: "description",
-              value:
-                "This metaobject was created by the Shopify app template to demonstrate the metaobject API.",
-            },
-          ],
-        },
-      },
-    },
-  );
+    ];
+    let errors = [];
+    for (const field of metafields) {
+      const res = await admin.graphql(CREATE_METAFIELD_DEFINITION, {
+        variables: { definition: { ...field, ownerType: "PRODUCT", pin: true } },
+      });
+      const data = await res.json();
+      if (data.data?.metafieldDefinitionCreate?.userErrors?.length > 0) {
+        errors.push(data.data.metafieldDefinitionCreate.userErrors);
+      }
+    }
+    return { success: true, message: errors.length > 0 ? "Metafelder mit Warnungen erstellt." : "Metafelder erfolgreich installiert!" };
+  }
 
-  const metaobjectResponseJson = await metaobjectResponse.json();
+  // Ansonsten: Speichere Settings
+  const apiKey = String(formData.get("openWeatherApiKey") || "");
+  const isActive = formData.get("isActive") === "true";
+  const fallbackEnabled = formData.get("fallbackEnabled") === "true";
 
-  return {
-    product: responseJson!.data!.productCreate!.product,
-    variant:
-      variantResponseJson!.data!.productVariantsBulkUpdate!.productVariants,
-    metaobject:
-      metaobjectResponseJson!.data!.metaobjectUpsert!.metaobject,
-  };
+  await prisma.appConfig.update({
+    where: { shop: shopDomain },
+    data: {
+      openWeatherApiKey: apiKey,
+      isActive,
+      fallbackEnabled
+    }
+  });
+
+  return { success: true, message: "Einstellungen gespeichert!" };
 };
 
+// 3. Das eigentliche Dashboard (Frontend UI)
 export default function Index() {
+  const { config, shopDomain } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
-
   const shopify = useAppBridge();
-  const isLoading =
-    ["loading", "submitting"].includes(fetcher.state) &&
-    fetcher.formMethod === "POST";
 
+  const isSaving = fetcher.state === "submitting" || fetcher.state === "loading";
+
+  // Erfolgs-Toast anzeigen, wenn Speichern erfolgreich war
   useEffect(() => {
-    if (fetcher.data?.product?.id) {
-      shopify.toast.show("Product created");
+    if (fetcher.data?.message) {
+      shopify.toast.show(fetcher.data.message as string);
     }
-  }, [fetcher.data?.product?.id, shopify]);
+  }, [fetcher.data, shopify]);
 
-  const generateProduct = () => fetcher.submit({}, { method: "POST" });
+  const bulkEditModeUrl = `shopify:admin/bulk?resource_name=Product&edit=metafields.weather_boost.season,metafields.weather_boost.condition`;
 
   return (
-    <s-page heading="Shopify app template">
-      <s-button slot="primary-action" onClick={generateProduct}>
-        Generate a product
-      </s-button>
+    <s-page heading="Weather-Boost Dashboard">
+      <s-box padding="base">
+        <s-paragraph>
+          Willkommen bei Weather-Boost! Konfiguriere hier deine App, damit sie Produkte basierend auf dem Wetter (oder der Jahreszeit) intelligent priorisieren kann.
+        </s-paragraph>
+      </s-box>
 
-      <s-section heading="Congrats on creating a new Shopify app 🎉">
-        <s-paragraph>
-          This embedded app template uses{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/tools/app-bridge"
-            target="_blank"
-          >
-            App Bridge
-          </s-link>{" "}
-          interface examples like an{" "}
-          <s-link href="/app/additional">additional page in the app nav</s-link>
-          , as well as an{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            Admin GraphQL
-          </s-link>{" "}
-          mutation demo, to provide a starting point for app development.
-        </s-paragraph>
-      </s-section>
-      <s-section heading="Get started with products">
-        <s-paragraph>
-          Generate a product with GraphQL and get the JSON output for that
-          product. Learn more about the{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql/latest/mutations/productCreate"
-            target="_blank"
-          >
-            productCreate
-          </s-link>{" "}
-          mutation in our API references. Includes a product{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/build/custom-data/metafields"
-            target="_blank"
-          >
-            metafield
-          </s-link>{" "}
-          and{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/build/custom-data/metaobjects"
-            target="_blank"
-          >
-            metaobject
-          </s-link>
-          .
-        </s-paragraph>
-        <s-stack direction="inline" gap="base">
-          <s-button
-            onClick={generateProduct}
-            {...(isLoading ? { loading: true } : {})}
-          >
-            Generate a product
-          </s-button>
-          {fetcher.data?.product && (
-            <s-button
-              onClick={() => {
-                shopify.intents.invoke?.("edit:shopify/Product", {
-                  value: fetcher.data?.product?.id,
-                });
-              }}
-              target="_blank"
-              variant="tertiary"
-            >
-              Edit product
+      <fetcher.Form method="post">
+        {/* Haupt-Einstellungen */}
+        <s-section heading="Wetter API Einstellungen">
+          <s-paragraph>
+            Um das aktuelle Wetter deiner Besucher abzurufen, benötigen wir einen kostenlosen API Key von
+            <s-link href="https://openweathermap.org/api" target="_blank"> OpenWeatherMap</s-link>.
+          </s-paragraph>
+
+          <s-box paddingBlockStart="base">
+            <label htmlFor="openWeatherApiKey" style={{ display: 'block', marginBottom: '8px', fontWeight: 'bold' }}>
+              OpenWeather API Key
+            </label>
+            <input
+              id="openWeatherApiKey"
+              name="openWeatherApiKey"
+              type="text"
+              defaultValue={config.openWeatherApiKey || ""}
+              placeholder="z.B. 1a2b3c4d5e6f7g8h9i0j..."
+              style={{ width: '100%', padding: '8px', border: '1px solid #ccc', borderRadius: '4px' }}
+            />
+          </s-box>
+
+          <s-box paddingBlockStart="base">
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+              <input
+                name="isActive"
+                type="checkbox"
+                value="true"
+                defaultChecked={config.isActive}
+              />
+              <span style={{ fontWeight: 'bold' }}>App & Widget im Shop aktivieren</span>
+            </label>
+          </s-box>
+
+          <s-box paddingBlockStart="base">
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+              <input
+                name="fallbackEnabled"
+                type="checkbox"
+                value="true"
+                defaultChecked={config.fallbackEnabled}
+              />
+              <span>Jahreszeiten-Fallback nutzen (Wenn Wetter nicht ermittelbar ist, z.B. bei AdBlockern)</span>
+            </label>
+          </s-box>
+
+          <s-box paddingBlockStart="large">
+            <s-button type="submit" {...(isSaving ? { loading: true } : {})}>
+              Einstellungen speichern
             </s-button>
-          )}
-        </s-stack>
-        {fetcher.data?.product && (
-          <s-section heading="productCreate mutation">
-            <s-stack direction="block" gap="base">
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.product, null, 2)}</code>
-                </pre>
-              </s-box>
+          </s-box>
+        </s-section>
+      </fetcher.Form>
 
-              <s-heading>productVariantsBulkUpdate mutation</s-heading>
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.variant, null, 2)}</code>
-                </pre>
-              </s-box>
+      {/* Produkt-Zuordnung (Die Antwort auf die User-Frage!) */}
+      <s-section heading="Produkte nach Wetter & Jahreszeit markieren">
+        <s-paragraph>
+          Die nötigen Metafelder ("Saison" und "Wetter") wurden bei der Installation automatisch in deinem Shopify Store angelegt.
+          Damit die App weiß, welche Produkte sie bei Regen oder im Sommer anzeigen soll, musst du diese Felder bei deinen Produkten ausfüllen.
+        </s-paragraph>
 
-              <s-heading>metaobjectUpsert mutation</s-heading>
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>
-                    {JSON.stringify(fetcher.data.metaobject, null, 2)}
-                  </code>
-                </pre>
-              </s-box>
-            </s-stack>
-          </s-section>
-        )}
+        <s-box paddingBlockStart="base">
+          <s-box padding="base" borderWidth="base" borderRadius="base" background="subdued" borderColor="border-subdued">
+            <strong>Tipp für viele Produkte: </strong>
+            Nutze den Shopify Massen-Editor, um blitzschnell hunderte Produkte gleichzeitig wie in einer Excel-Tabelle zu taggen.
+          </s-box>
+        </s-box>
+
+        <s-box paddingBlockStart="base">
+          <s-button
+            variant="primary"
+            onClick={() => shopify.toast.show("Öffne Bulk Editor...")}
+            href={bulkEditModeUrl}
+            target="_top"
+          >
+            Alle Produkte im Bulk-Editor bearbeiten (Massenbearbeitung)
+          </s-button>
+        </s-box>
       </s-section>
 
-      <s-section slot="aside" heading="App template specs">
-        <s-paragraph>
-          <s-text>Framework: </s-text>
-          <s-link href="https://reactrouter.com/" target="_blank">
-            React Router
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Interface: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/app-home/using-polaris-components"
-            target="_blank"
-          >
-            Polaris web components
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>API: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            GraphQL
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Custom data: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/apps/build/custom-data"
-            target="_blank"
-          >
-            Metafields &amp; metaobjects
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Database: </s-text>
-          <s-link href="https://www.prisma.io/" target="_blank">
-            Prisma
-          </s-link>
-        </s-paragraph>
+      <s-section heading="Troubleshooting (Fehlerbehebung)">
+        <fetcher.Form method="post">
+          <s-paragraph>
+            Falls die Metafelder (Saison & Wetter) nicht in deinen Produkten auftauchen, klicke hier, um die Installation in deinem Store jetzt manuell zu erzwingen.
+          </s-paragraph>
+          <s-box paddingBlockStart="base">
+            <input type="hidden" name="actionType" value="install_metafields" />
+            <s-button type="submit" {...(isSaving ? { loading: true } : {})}>
+              Metafelder jetzt erzwingen (Installieren)
+            </s-button>
+          </s-box>
+        </fetcher.Form>
       </s-section>
 
-      <s-section slot="aside" heading="Next steps">
-        <s-unordered-list>
-          <s-list-item>
-            Build an{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/getting-started/build-app-example"
-              target="_blank"
-            >
-              example app
-            </s-link>
-          </s-list-item>
-          <s-list-item>
-            Explore Shopify&apos;s API with{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/tools/graphiql-admin-api"
-              target="_blank"
-            >
-              GraphiQL
-            </s-link>
-          </s-list-item>
-        </s-unordered-list>
-      </s-section>
     </s-page>
   );
 }
